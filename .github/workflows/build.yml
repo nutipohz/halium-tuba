@@ -1,0 +1,87 @@
+name: Build Halium 7.1 system.img for Xperia XA (tuba)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Maximize disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          sudo swapoff -a || true
+          sudo fallocate -l 12G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          df -h
+
+      - name: Install build dependencies (OpenJDK 8 & tools)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openjdk-8-jdk bison g++-multilib gcc-multilib git gnupg gperf \
+            lib32ncurses-dev lib32z1-dev libc6-dev-i386 libgl1-mesa-dev libxml2-utils make \
+            unzip xsltproc zip bc lzop cpio imagemagick pngcrush schedtool curl repo
+          sudo update-alternatives --set java /usr/lib/jvm/java-8-openjdk-amd64/jre/bin/java
+          sudo update-alternatives --set javac /usr/lib/jvm/java-8-openjdk-amd64/bin/javac
+          sudo ln -sf /usr/lib/x86_64-linux-gnu/libncurses.so.6 /usr/lib/x86_64-linux-gnu/libncurses.so.5
+          sudo ln -sf /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5
+
+      - name: Initialize and sync Halium 7.1 + SonyCustoms trees
+        run: |
+          sudo mkdir -p /mnt/halium && sudo chown -R $USER:$USER /mnt/halium
+          cd /mnt/halium
+          git config --global user.name "Builder"
+          git config --global user.email "builder@example.com"
+          repo init -u https://github.com/Halium/android -b halium-7.1 --depth=1
+          mkdir -p .repo/local_manifests
+          cat << 'EOF' > .repo/local_manifests/tuba.xml
+          <?xml version="1.0" encoding="UTF-8"?>
+          <manifest>
+            <remote name="gh" fetch="https://github.com/" />
+            <project name="SonyCustoms/device_sony_tuba" path="device/sony/tuba" remote="gh" revision="los-14.1" />
+            <project name="SonyCustoms/vendor_sony_tuba" path="vendor/sony/tuba" remote="gh" revision="los-14.1" />
+            <project name="SonyCustoms/device_cyanogen_mt6755-common" path="device/cyanogen/mt6755-common" remote="gh" revision="los-14.1" />
+            <project name="SonyCustoms/kernel_sony_tuba" path="kernel/sony/tuba" remote="gh" revision="los-14.1" />
+          </manifest>
+          EOF
+          repo sync -c --force-sync --no-clone-bundle --no-tags -j4
+          sudo ln -sf /mnt/halium/prebuilts/python/linux-x86/2.7.5/bin/python2 /usr/local/bin/python2
+          sudo ln -sf /mnt/halium/prebuilts/python/linux-x86/2.7.5/bin/python2 /usr/local/bin/python
+
+      - name: Apply tuba fixes
+        run: |
+          cd /mnt/halium
+          mv device/cyanogen/mt6755-common/hal/libstagefright_color_conversion/Android.mk device/cyanogen/mt6755-common/hal/libstagefright_color_conversion/Android.mk.bak
+          mkdir -p device/sony/tuba/rootdir
+          cp device/cyanogen/mt6755-common/rootdir/fstab.mt6755 device/sony/tuba/rootdir/
+          sed -i 's/TARGET_KERNEL_CONFIG := tuba_defconfig/TARGET_KERNEL_CONFIG := tubass_defconfig/' device/sony/tuba/BoardConfig.mk
+          sed -i 's/^RECOVERY_VARIANT/#RECOVERY_VARIANT/g' device/sony/tuba/BoardConfig.mk device/cyanogen/mt6755-common/BoardConfigCommon.mk
+          sed -i 's/^TW_/#TW_/g' device/sony/tuba/BoardConfig.mk device/cyanogen/mt6755-common/BoardConfigCommon.mk
+          mv bootable/recovery/Android.mk bootable/recovery/Android.mk.bak
+
+      - name: Build system.img
+        run: |
+          cd /mnt/halium
+          export LC_ALL=C
+          export USE_NINJA=false
+          export JACK_SERVER_VM_ARGUMENTS="-Dfile.encoding=UTF-8 -XX:+TieredCompilation -Xmx4g"
+          source build/envsetup.sh
+          breakfast tuba
+          mka systemimage
+          ls -lh out/target/product/tuba/system.img
+          cp out/target/product/tuba/system.img /tmp/system.img
+
+      - name: Upload system.img to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: halium-7.1-tuba-${{ github.run_number }}
+          name: Halium 7.1 system.img (Build #${{ github.run_number }})
+          files: /tmp/system.img
